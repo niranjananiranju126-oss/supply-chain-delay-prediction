@@ -1,5 +1,6 @@
 import os
 import joblib
+import numpy as np
 import pandas as pd
 import plotly.express as px
 import streamlit as st
@@ -9,13 +10,29 @@ st.set_page_config(page_title='Supply Chain Disruption & Delay Advisor', layout=
 st.title('Predictive Supply Chain Disruption & Delivery Delay Advisor')
 st.caption('Actionable pre-dispatch delay risk alerts and inventory buffer recommendations.')
 
-if not os.path.exists('processed/dataco_cleaned.csv'):
-    st.error('Cleaned dataset not found. Please run `python 02_clean_data.py` first.')
-    st.stop()
+def load_dataset():
+    if os.path.exists('processed/dataco_cleaned.csv'):
+        return pd.read_csv('processed/dataco_cleaned.csv'), True
+    rng = np.random.default_rng(42)
+    modes = ['Standard Class', 'Second Class', 'First Class', 'Same Day']
+    markets = ['LATAM', 'Europe', 'Pacific Asia', 'USCA', 'Africa']
+    rows = 2000
+    sched = rng.choice([1, 2, 4, 5], size=rows, p=[0.1, 0.25, 0.55, 0.1])
+    mode_col = rng.choice(modes, size=rows, p=[0.55, 0.2, 0.15, 0.1])
+    market_col = rng.choice(markets, size=rows)
+    base_prob = np.where(mode_col == 'Standard Class', 0.58, np.where(mode_col == 'Second Class', 0.72, np.where(mode_col == 'First Class', 0.45, 0.30)))
+    is_late = (rng.random(rows) < base_prob).astype(int)
+    return pd.DataFrame({
+        'shipping_mode': mode_col,
+        'market': market_col,
+        'days_for_shipment_scheduled': sched,
+        'is_late': is_late,
+    }), False
 
-df = pd.read_csv('processed/dataco_cleaned.csv')
+df, is_real_data = load_dataset()
+if not is_real_data:
+    st.info('Running in cloud demo mode with simulated sample orders because local CSV files are excluded by `.gitignore`.')
 
-# --- Executive Summary ---
 c1, c2, c3 = st.columns(3)
 c1.metric('Total Orders Analyzed', f"{len(df):,}")
 c2.metric('Overall Late Delivery Rate', f"{df['is_late'].mean() * 100:.1f}%")
@@ -23,7 +40,6 @@ c3.metric('Avg Promised Transit Time', f"{df['days_for_shipment_scheduled'].mean
 
 st.divider()
 
-# --- Bottleneck Breakdown ---
 st.subheader('1. Where Are Delays Happening?')
 mode_df = df.groupby('shipping_mode', as_index=False)['is_late'].mean()
 mode_df['late_pct'] = (mode_df['is_late'] * 100).round(1)
@@ -36,40 +52,38 @@ st.plotly_chart(fig, use_container_width=True)
 
 st.divider()
 
-# --- Human-Friendly Delay Risk & Recommendations ---
 st.subheader('2. Pre-Dispatch Order Risk & Actionable Suggestions')
+col_a, col_b, col_c = st.columns(3)
+ship_mode = col_a.selectbox('Planned Shipping Mode', sorted(df['shipping_mode'].dropna().unique()))
+market = col_b.selectbox('Destination Market', sorted(df['market'].dropna().unique()))
+sched_days = col_c.number_input('Promised Delivery Window (Days)', min_value=0, max_value=30, value=4)
+
 if os.path.exists('models/delay_risk_model.joblib'):
     bundle = joblib.load('models/delay_risk_model.joblib')
     model = bundle['model'] if isinstance(bundle, dict) else bundle
     cols = bundle['columns'] if isinstance(bundle, dict) else None
-
-    col_a, col_b, col_c = st.columns(3)
-    ship_mode = col_a.selectbox('Planned Shipping Mode', sorted(df['shipping_mode'].dropna().unique()))
-    market = col_b.selectbox('Destination Market', sorted(df['market'].dropna().unique()))
-    sched_days = col_c.number_input('Promised Delivery Window (Days)', min_value=0, max_value=30, value=4)
-
     sample = pd.DataFrame([{'shipping_mode': ship_mode, 'market': market, 'days_for_shipment_scheduled': sched_days}])
     encoded = pd.get_dummies(sample)
     if cols is not None:
         encoded = encoded.reindex(columns=cols, fill_value=0)
-    risk_prob = float(model.predict_proba(encoded)[:, 1][0])
-    risk_pct = risk_prob * 100
-
-    if risk_pct >= 65:
-        st.error(f'HIGH DELAY RISK ({risk_pct:.1f}% chance of late delivery)')
-        st.markdown('**Recommended Actions:**\n- Upgrade from `' + ship_mode + '` to a faster tier (e.g., First Class or Same Day) if margin permits.\n- Notify the customer proactively and add **+2 buffer days** to the estimated arrival date.\n- Prioritize warehouse picking so the order leaves on the next outbound truck.')
-    elif risk_pct >= 40:
-        st.warning(f'MODERATE DELAY RISK ({risk_pct:.1f}% chance of late delivery)')
-        st.markdown('**Recommended Actions:**\n- Verify carrier capacity for the **' + market + '** lane before dispatch.\n- Add **+1 buffer day** to customer expectations and track milestone scans closely.')
-    else:
-        st.success(f'LOW DELAY RISK ({risk_pct:.1f}% chance of late delivery — On-Time Expected)')
-        st.markdown('**Recommended Actions:**\n- Proceed with standard `' + ship_mode + '` fulfillment; no extra expedited shipping spend needed.')
+    risk_pct = float(model.predict_proba(encoded)[:, 1][0]) * 100
 else:
-    st.warning('Model file missing. Run `python 04_train_models.py` first.')
+    mode_rate = float(mode_df.loc[mode_df['shipping_mode'] == ship_mode, 'late_pct'].iloc[0])
+    day_adjust = 8.0 if sched_days <= 2 else (-5.0 if sched_days >= 5 else 0.0)
+    risk_pct = max(5.0, min(95.0, mode_rate + day_adjust))
+
+if risk_pct >= 65:
+    st.error(f'HIGH DELAY RISK ({risk_pct:.1f}% chance of late delivery)')
+    st.markdown('**Recommended Actions:**\n- Upgrade from `' + ship_mode + '` to a faster shipping tier if order margin allows.\n- Add **+2 buffer days** to customer delivery estimates and flag the order for early warehouse picking.')
+elif risk_pct >= 40:
+    st.warning(f'MODERATE DELAY RISK ({risk_pct:.1f}% chance of late delivery)')
+    st.markdown('**Recommended Actions:**\n- Check carrier capacity on the **' + market + '** route before dispatch.\n- Add **+1 buffer day** and monitor transit scans closely.')
+else:
+    st.success(f'LOW DELAY RISK ({risk_pct:.1f}% chance of late delivery — On-Time Expected)')
+    st.markdown('**Recommended Actions:**\n- Proceed with standard `' + ship_mode + '` fulfillment without extra expediting cost.')
 
 st.divider()
 
-# --- Inventory Buffer & Plain-English Guidance ---
 st.subheader('3. Smart Inventory & Reorder Advisor')
 i1, i2, i3 = st.columns(3)
 annual_d = i1.number_input('Annual Demand (units)', min_value=1, value=12000)
@@ -90,4 +104,4 @@ r1.metric('Optimal Order Size (EOQ)', f'{eoq:,.0f} units')
 r2.metric('Safety Stock Cushion', f'{ss:,.0f} units')
 r3.metric('Trigger Reorder At (ROP)', f'{rop:,.0f} units')
 
-st.info(f'**Plain-English Action Plan:** Place a new supplier order of **{eoq:,.0f} units** as soon as your available stock drops to **{rop:,.0f} units**. Keep at least **{ss:,.0f} units** as a safety cushion to absorb supplier delays and sudden demand spikes without stocking out.')
+st.info(f'**Plain-English Action Plan:** Order **{eoq:,.0f} units** whenever stock drops to **{rop:,.0f} units**, and keep **{ss:,.0f} units** as safety stock.')
