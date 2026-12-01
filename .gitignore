@@ -1,0 +1,56 @@
+# Python byte-compiled files & caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+build/
+dist/
+
+# Virtual environments
+venv/
+.venv/
+env/
+ENV/
+conda-meta/
+
+# Environment variables, secrets & local databases
+.env
+.env.*
+*.sqlite
+*.sqlite3
+*.db
+
+# Raw & processed datasets / archives (GitHub blocks files > 100 MB)
+*.csv
+*.zip
+*.parquet
+*.feather
+*.xlsx
+data/
+processed/
+
+# Trained ML models & large serialized artifacts
+*.joblib
+*.pkl
+*.pickle
+*.h5
+*.onnx
+models/
+
+# Generated charts, reports & temporary exports
+reports/
+*.png
+*.jpg
+*.jpeg
+*.pdf
+
+# OS & editor / IDE metadata
+.DS_Store
+Thumbs.db
+.spyproject/
+.ropeproject/
+.vscode/
+.idea/
+*.swp
