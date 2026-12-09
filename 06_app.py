@@ -1,107 +1,281 @@
-import os
+from datetime import datetime
+from pathlib import Path
 import joblib
 import numpy as np
 import pandas as pd
 import plotly.express as px
+import requests
 import streamlit as st
-from inventory_math_helper import calculate_eoq, calculate_safety_stock, calculate_reorder_point
 
-st.set_page_config(page_title='Supply Chain Disruption & Delay Advisor', layout='wide')
-st.title('Predictive Supply Chain Disruption & Delivery Delay Advisor')
-st.caption('Actionable pre-dispatch delay risk alerts and inventory buffer recommendations.')
+from clean_data_02 import MARKETS, MODE_BASE_LATE_RATES, SHIPPING_MODES, load_supply_chain_data
+from inventory_math_helper import compute_dynamic_inventory
 
-def load_dataset():
-    if os.path.exists('processed/dataco_cleaned.csv'):
-        return pd.read_csv('processed/dataco_cleaned.csv'), True
-    rng = np.random.default_rng(42)
-    modes = ['Standard Class', 'Second Class', 'First Class', 'Same Day']
-    markets = ['LATAM', 'Europe', 'Pacific Asia', 'USCA', 'Africa']
-    rows = 2000
-    sched = rng.choice([1, 2, 4, 5], size=rows, p=[0.1, 0.25, 0.55, 0.1])
-    mode_col = rng.choice(modes, size=rows, p=[0.55, 0.2, 0.15, 0.1])
-    market_col = rng.choice(markets, size=rows)
-    base_prob = np.where(mode_col == 'Standard Class', 0.58, np.where(mode_col == 'Second Class', 0.72, np.where(mode_col == 'First Class', 0.45, 0.30)))
-    is_late = (rng.random(rows) < base_prob).astype(int)
-    return pd.DataFrame({
-        'shipping_mode': mode_col,
-        'market': market_col,
-        'days_for_shipment_scheduled': sched,
-        'is_late': is_late,
-    }), False
+st.set_page_config(
+    page_title="Predictive Supply Chain Disruption & Delivery Delay Advisor",
+    page_icon="🚚",
+    layout="wide",
+)
 
-df, is_real_data = load_dataset()
-if not is_real_data:
-    st.info('Running in cloud demo mode with simulated sample orders because local CSV files are excluded by `.gitignore`.')
+MARKET_COORDS = {
+    "Europe": (51.92, 4.48),          # Rotterdam Hub
+    "Pacific Asia": (1.29, 103.85),   # Singapore Hub
+    "USCA": (33.74, -118.27),         # Los Angeles Hub
+    "LATAM": (8.98, -79.52),          # Panama Hub
+    "Africa": (-29.85, 31.02),        # Durban Hub
+}
 
-c1, c2, c3 = st.columns(3)
-c1.metric('Total Orders Analyzed', f"{len(df):,}")
-c2.metric('Overall Late Delivery Rate', f"{df['is_late'].mean() * 100:.1f}%")
-c3.metric('Avg Promised Transit Time', f"{df['days_for_shipment_scheduled'].mean():.1f} days")
+MARKET_RISK_ADJ = {
+    "Europe": 0.020,
+    "Pacific Asia": 0.030,
+    "LATAM": 0.010,
+    "USCA": -0.020,
+    "Africa": 0.040,
+}
+
+
+@st.cache_resource(show_spinner=False)
+def load_trained_model():
+    """Loads a saved model artifact if present in the repo directory."""
+    for filename in ["xgb_delay_model.pkl", "xgboost_model.pkl", "model.pkl", "rf_model.pkl"]:
+        path = Path(filename)
+        if path.exists():
+            try:
+                return joblib.load(path), filename
+            except Exception:
+                pass
+    return None, None
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def get_live_weather_penalty(market: str) -> tuple[float, str]:
+    """Queries Open-Meteo for live destination hub wind & precipitation."""
+    lat, lon = MARKET_COORDS.get(market, (51.92, 4.48))
+    url = (
+        f"https://api.open-meteo.com/v1/forecast"
+        f"?latitude={lat}&longitude={lon}&current=wind_speed_10m,precipitation"
+    )
+    try:
+        payload = requests.get(url, timeout=4).json()
+        current = payload.get("current", {})
+        wind = float(current.get("wind_speed_10m", 0.0))
+        precip = float(current.get("precipitation", 0.0))
+
+        if wind >= 40.0 or precip >= 5.0:
+            return 0.12, f"Severe Weather (Wind {wind:.1f} km/h, Rain {precip:.1f} mm) | +12.0% risk"
+        if wind >= 25.0 or precip >= 1.0:
+            return 0.05, f"Moderate Weather (Wind {wind:.1f} km/h, Rain {precip:.1f} mm) | +5.0% risk"
+        return 0.00, f"Clear Hub (Wind {wind:.1f} km/h, Rain {precip:.1f} mm) | +0.0% risk"
+    except Exception:
+        return 0.00, "Weather API offline | Using baseline model"
+
+
+def predict_delay_probability(
+    shipping_mode: str,
+    market: str,
+    promised_days: float,
+    weather_penalty: float = 0.0,
+    model=None,
+) -> float:
+    """Computes calibrated delay probability combining mode/market/window signals and live weather."""
+    base = MODE_BASE_LATE_RATES.get(shipping_mode, 0.566)
+    market_shift = MARKET_RISK_ADJ.get(market, 0.0)
+    window_shift = (float(promised_days) - 4.0) * 0.015
+
+    heuristic_prob = float(np.clip(base + market_shift + window_shift + weather_penalty, 0.03, 0.98))
+
+    if model is not None and hasattr(model, "predict_proba"):
+        try:
+            mode_idx = SHIPPING_MODES.index(shipping_mode) if shipping_mode in SHIPPING_MODES else 2
+            mkt_idx = MARKETS.index(market) if market in MARKETS else 0
+            features = np.array([[mode_idx, mkt_idx, float(promised_days)]])
+            model_prob = float(model.predict_proba(features)[0][1])
+            blended = 0.70 * model_prob + 0.30 * heuristic_prob + weather_penalty
+            return float(np.clip(blended, 0.03, 0.98))
+        except Exception:
+            return heuristic_prob
+
+    return heuristic_prob
+
+
+def risk_badge(prob: float) -> tuple[str, str]:
+    pct = prob * 100.0
+    if pct >= 65.0:
+        return "HIGH DELAY RISK", "🔴"
+    if pct >= 45.0:
+        return "MODERATE DELAY RISK", "🟡"
+    return "LOW DELAY RISK", "🟢"
+
+
+# --- SIDEBAR CONTROLS ---
+st.sidebar.title("⚡ Real-Time Control Center")
+uploaded_csv = st.sidebar.file_uploader("Upload Order CSV (Optional)", type=["csv"])
+live_stream_enabled = st.sidebar.toggle("Live Incoming Order Feed (10s)", value=True)
+alert_threshold_pct = st.sidebar.slider("High-Risk Alert Threshold (%)", min_value=30, max_value=90, value=65)
+poll_seconds = st.sidebar.select_slider("Stream Refresh Interval (sec)", options=[5, 10, 15, 30], value=10)
+
+df_orders, data_source_label = load_supply_chain_data(uploaded_csv)
+trained_model, model_filename = load_trained_model()
+
+st.sidebar.caption(f"**Data Source:** {data_source_label}")
+st.sidebar.caption(f"**Model:** {model_filename if model_filename else 'Calibrated Risk Engine'}")
+
+# --- HEADER & SECTION 1: WHERE ARE DELAYS HAPPENING? ---
+st.title("Predictive Supply Chain Disruption & Delivery Delay Advisor")
+st.caption("Real-time delay diagnostics, pre-dispatch risk scoring, and dynamic inventory simulation.")
+
+overall_late_rate = float(df_orders["late_delivery"].mean() * 100.0)
+avg_promised_days = float(df_orders["promised_days"].mean())
+
+st.header("1. Where Are Delays Happening?")
+k1, k2, k3 = st.columns(3)
+k1.metric("Orders Analyzed", f"{len(df_orders):,}")
+k2.metric("Overall Late Delivery Rate", f"{overall_late_rate:.1f}%")
+k3.metric("Avg Promised Transit Time", f"{avg_promised_days:.1f} days")
+
+mode_summary = (
+    df_orders.groupby("shipping_mode", as_index=False)
+    .agg(
+        orders=("order_id", "count"),
+        late_rate_pct=("late_delivery", lambda s: round(float(s.mean() * 100.0), 1)),
+        avg_days=("promised_days", lambda s: round(float(s.mean()), 1)),
+    )
+    .sort_values("late_rate_pct", ascending=False)
+)
+
+col_chart, col_table = st.columns([1.4, 1.0])
+with col_chart:
+    fig_modes = px.bar(
+        mode_summary,
+        x="shipping_mode",
+        y="late_rate_pct",
+        color="late_rate_pct",
+        color_continuous_scale="OrRd",
+        text="late_rate_pct",
+        title="Late Delivery Rate (%) by Shipping Mode",
+        labels={"shipping_mode": "Shipping Mode", "late_rate_pct": "Late Rate (%)"},
+    )
+    fig_modes.update_traces(texttemplate="%{text:.1f}%", textposition="outside")
+    fig_modes.update_layout(showlegend=False, coloraxis_showscale=False, yaxis_range=[0, 85])
+    st.plotly_chart(fig_modes, use_container_width=True)
+
+with col_table:
+    st.dataframe(mode_summary, use_container_width=True, hide_index=True)
 
 st.divider()
 
-st.subheader('1. Where Are Delays Happening?')
-mode_df = df.groupby('shipping_mode', as_index=False)['is_late'].mean()
-mode_df['late_pct'] = (mode_df['is_late'] * 100).round(1)
-worst_mode = mode_df.sort_values('late_pct', ascending=False).iloc[0]
+# --- SECTION 2: PRE-DISPATCH SIMULATOR & LIVE ORDER STREAM ---
+st.header("2. Pre-Dispatch Risk Simulator & Live Order Stream")
 
-st.write(f"**Key Finding:** `{worst_mode['shipping_mode']}` has the highest delay rate at **{worst_mode['late_pct']}%**.")
-fig = px.bar(mode_df, x='shipping_mode', y='late_pct', text='late_pct', labels={'shipping_mode': 'Shipping Mode', 'late_pct': 'Late Delivery Rate (%)'})
-fig.update_traces(texttemplate='%{text}%', textposition='outside')
-st.plotly_chart(fig, use_container_width=True)
+sim_col1, sim_col2, sim_col3 = st.columns(3)
+sim_mode = sim_col1.selectbox("Planned Shipping Mode", SHIPPING_MODES, index=3)
+sim_market = sim_col2.selectbox("Destination Market", MARKETS, index=0)
+sim_days = sim_col3.slider("Delivery Window (Days)", min_value=1, max_value=14, value=7)
 
-st.divider()
-
-st.subheader('2. Pre-Dispatch Order Risk & Actionable Suggestions')
-col_a, col_b, col_c = st.columns(3)
-ship_mode = col_a.selectbox('Planned Shipping Mode', sorted(df['shipping_mode'].dropna().unique()))
-market = col_b.selectbox('Destination Market', sorted(df['market'].dropna().unique()))
-sched_days = col_c.number_input('Promised Delivery Window (Days)', min_value=0, max_value=30, value=4)
-
-if os.path.exists('models/delay_risk_model.joblib'):
-    bundle = joblib.load('models/delay_risk_model.joblib')
-    model = bundle['model'] if isinstance(bundle, dict) else bundle
-    cols = bundle['columns'] if isinstance(bundle, dict) else None
-    sample = pd.DataFrame([{'shipping_mode': ship_mode, 'market': market, 'days_for_shipment_scheduled': sched_days}])
-    encoded = pd.get_dummies(sample)
-    if cols is not None:
-        encoded = encoded.reindex(columns=cols, fill_value=0)
-    risk_pct = float(model.predict_proba(encoded)[:, 1][0]) * 100
-else:
-    mode_rate = float(mode_df.loc[mode_df['shipping_mode'] == ship_mode, 'late_pct'].iloc[0])
-    day_adjust = 8.0 if sched_days <= 2 else (-5.0 if sched_days >= 5 else 0.0)
-    risk_pct = max(5.0, min(95.0, mode_rate + day_adjust))
-
-if risk_pct >= 65:
-    st.error(f'HIGH DELAY RISK ({risk_pct:.1f}% chance of late delivery)')
-    st.markdown('**Recommended Actions:**\n- Upgrade from `' + ship_mode + '` to a faster shipping tier if order margin allows.\n- Add **+2 buffer days** to customer delivery estimates and flag the order for early warehouse picking.')
-elif risk_pct >= 40:
-    st.warning(f'MODERATE DELAY RISK ({risk_pct:.1f}% chance of late delivery)')
-    st.markdown('**Recommended Actions:**\n- Check carrier capacity on the **' + market + '** route before dispatch.\n- Add **+1 buffer day** and monitor transit scans closely.')
-else:
-    st.success(f'LOW DELAY RISK ({risk_pct:.1f}% chance of late delivery — On-Time Expected)')
-    st.markdown('**Recommended Actions:**\n- Proceed with standard `' + ship_mode + '` fulfillment without extra expediting cost.')
-
-st.divider()
-
-st.subheader('3. Smart Inventory & Reorder Advisor')
-i1, i2, i3 = st.columns(3)
-annual_d = i1.number_input('Annual Demand (units)', min_value=1, value=12000)
-order_c = i2.number_input('Cost per Purchase Order ($)', min_value=1.0, value=50.0)
-hold_c = i3.number_input('Annual Holding Cost per Unit ($)', min_value=0.1, value=4.0)
-
-i4, i5, i6 = st.columns(3)
-avg_d = i4.number_input('Average Daily Sales (units)', min_value=0.1, value=40.0)
-std_d = i5.number_input('Daily Sales Fluctuation (Std Dev)', min_value=0.0, value=12.0)
-lt_days = i6.number_input('Supplier Lead Time (days)', min_value=1.0, value=5.0)
-
-eoq = calculate_eoq(annual_d, order_c, hold_c)
-ss = calculate_safety_stock(std_d, lt_days)
-rop = calculate_reorder_point(avg_d, lt_days, ss)
+weather_penalty, weather_status = get_live_weather_penalty(sim_market)
+sim_prob = predict_delay_probability(sim_mode, sim_market, sim_days, weather_penalty, trained_model)
+risk_label, risk_icon = risk_badge(sim_prob)
 
 r1, r2, r3 = st.columns(3)
-r1.metric('Optimal Order Size (EOQ)', f'{eoq:,.0f} units')
-r2.metric('Safety Stock Cushion', f'{ss:,.0f} units')
-r3.metric('Trigger Reorder At (ROP)', f'{rop:,.0f} units')
+r1.metric("Predicted Delay Probability", f"{sim_prob * 100.0:.1f}%")
+r2.metric("Risk Level", f"{risk_icon} {risk_label}")
+r3.metric("Live Hub Weather Impact", f"+{weather_penalty * 100.0:.1f}%", weather_status.split("|")[0].strip())
 
-st.info(f'**Plain-English Action Plan:** Order **{eoq:,.0f} units** whenever stock drops to **{rop:,.0f} units**, and keep **{ss:,.0f} units** as safety stock.')
+if sim_prob * 100.0 >= alert_threshold_pct:
+    st.warning(
+        f"**Action Recommended:** Switching from **{sim_mode}** to **First Class** or **Same Day** "
+        f"reduces delay exposure for **{sim_market}** ({sim_days}-day window) while factoring in **{weather_status}**."
+    )
+else:
+    st.success(f"**Within Threshold:** Current plan for **{sim_mode}** to **{sim_market}** is below your {alert_threshold_pct}% alert threshold.")
+
+st.subheader("Live Incoming Order Queue")
+
+
+@st.fragment(run_every=f"{poll_seconds}s" if live_stream_enabled else None)
+def render_live_order_stream():
+    rng = np.random.default_rng()
+    batch_rows = []
+    for _ in range(6):
+        m = str(rng.choice(SHIPPING_MODES, p=[0.10, 0.15, 0.50, 0.25]))
+        mkt = str(rng.choice(MARKETS))
+        days = int(rng.integers(2, 9))
+        val = float(np.round(rng.uniform(75.0, 1800.0), 2))
+        w_pen, w_msg = get_live_weather_penalty(mkt)
+        prob = predict_delay_probability(m, mkt, days, w_pen, trained_model)
+        pct = round(prob * 100.0, 1)
+
+        if pct >= alert_threshold_pct:
+            rec = "Upgrade to First Class" if m in ["Second Class", "Standard Class"] else "Expedite & Notify"
+        else:
+            rec = "Standard Dispatch"
+
+        batch_rows.append({
+            "Time": datetime.now().strftime("%H:%M:%S"),
+            "Order ID": f"LIVE-{int(rng.integers(10000, 99999))}",
+            "Shipping Mode": m,
+            "Market": mkt,
+            "Window (d)": days,
+            "Value ($)": val,
+            "Delay Risk (%)": pct,
+            "Hub Signal": w_msg.split("|")[0].strip(),
+            "Action": rec,
+        })
+
+    live_df = pd.DataFrame(batch_rows)
+    flagged = int((live_df["Delay Risk (%)"] >= alert_threshold_pct).sum())
+
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Live Batch Orders", len(live_df), f"Every {poll_seconds}s" if live_stream_enabled else "Paused")
+    m2.metric("Batch Avg Delay Risk", f"{live_df['Delay Risk (%)'].mean():.1f}%")
+    m3.metric("Orders Above Threshold", flagged, delta="Intervene" if flagged else "Normal", delta_color="inverse")
+
+    st.dataframe(live_df, use_container_width=True, hide_index=True)
+    st.download_button(
+        label="Download Live Batch Action CSV",
+        data=live_df.to_csv(index=False).encode("utf-8"),
+        file_name=f"live_dispatch_batch_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv",
+        mime="text/csv",
+    )
+
+
+render_live_order_stream()
+
+st.divider()
+
+# --- SECTION 3: DYNAMIC REORDER POINT & MONTE CARLO SIMULATION ---
+st.header("3. Dynamic Reorder Point & Stockout Simulator")
+
+inv1, inv2, inv3, inv4 = st.columns(4)
+daily_demand = inv1.number_input("Avg Daily Demand (units)", min_value=1, max_value=5000, value=30)
+base_lead_time = inv2.number_input("Base Lead Time (days)", min_value=1, max_value=60, value=5)
+replenish_mode = inv3.selectbox("Replenishment Mode", SHIPPING_MODES, index=3)
+replenish_market = inv4.selectbox("Supply Hub Market", MARKETS, index=0)
+
+rep_weather_pen, _ = get_live_weather_penalty(replenish_market)
+rep_delay_prob = predict_delay_probability(replenish_mode, replenish_market, base_lead_time, rep_weather_pen, trained_model)
+
+inv_stats = compute_dynamic_inventory(
+    daily_demand=float(daily_demand),
+    base_lead_time=float(base_lead_time),
+    delay_probability=rep_delay_prob,
+)
+
+s1, s2, s3, s4 = st.columns(4)
+s1.metric("Mode Delay Risk", f"{rep_delay_prob * 100.0:.1f}%", replenish_mode)
+s2.metric("Risk-Adjusted Lead Time", f"{inv_stats['effective_lead_time']:.1f} days", f"+{inv_stats['delay_buffer_days']:.1f}d buffer")
+s3.metric("Dynamic Reorder Point", f"{inv_stats['dynamic_rop']:,} units", f"Safety stock: {inv_stats['safety_stock']:,}")
+s4.metric("30-Day Stockout Risk", f"{inv_stats['stockout_probability']:.1f}%", f"EOQ: {inv_stats['eoq']:,} units")
+
+fig_mc = px.histogram(
+    inv_stats["lead_time_demand_samples"],
+    nbins=35,
+    title="Monte Carlo Lead-Time Demand Distribution (1,000 Simulations)",
+    labels={"value": "Demand During Lead Time (Units)", "count": "Simulated Runs"},
+)
+fig_mc.add_vline(
+    x=inv_stats["dynamic_rop"],
+    line_dash="dash",
+    line_color="red",
+    annotation_text=f"ROP: {inv_stats['dynamic_rop']}",
+)
+st.plotly_chart(fig_mc, use_container_width=True)
