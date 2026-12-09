@@ -1,4 +1,5 @@
 from datetime import datetime
+import importlib.util
 from pathlib import Path
 import joblib
 import numpy as np
@@ -7,8 +8,18 @@ import plotly.express as px
 import requests
 import streamlit as st
 
-from clean_data_02 import MARKETS, MODE_BASE_LATE_RATES, SHIPPING_MODES, load_supply_chain_data
 from inventory_math_helper import compute_dynamic_inventory
+
+# Load 02_clean_data.py dynamically since the filename starts with digits
+_clean_data_path = Path(__file__).resolve().parent / "02_clean_data.py"
+_spec = importlib.util.spec_from_file_location("clean_data_module", _clean_data_path)
+_clean_data = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_clean_data)
+
+MARKETS = _clean_data.MARKETS
+MODE_BASE_LATE_RATES = _clean_data.MODE_BASE_LATE_RATES
+SHIPPING_MODES = _clean_data.SHIPPING_MODES
+load_supply_chain_data = _clean_data.load_supply_chain_data
 
 st.set_page_config(
     page_title="Predictive Supply Chain Disruption & Delivery Delay Advisor",
@@ -37,7 +48,7 @@ MARKET_RISK_ADJ = {
 def load_trained_model():
     """Loads a saved model artifact if present in the repo directory."""
     for filename in ["xgb_delay_model.pkl", "xgboost_model.pkl", "model.pkl", "rf_model.pkl"]:
-        path = Path(filename)
+        path = Path(__file__).resolve().parent / filename
         if path.exists():
             try:
                 return joblib.load(path), filename
@@ -186,7 +197,10 @@ if sim_prob * 100.0 >= alert_threshold_pct:
         f"reduces delay exposure for **{sim_market}** ({sim_days}-day window) while factoring in **{weather_status}**."
     )
 else:
-    st.success(f"**Within Threshold:** Current plan for **{sim_mode}** to **{sim_market}** is below your {alert_threshold_pct}% alert threshold.")
+    st.success(
+        f"**Within Threshold:** Current plan for **{sim_mode}** to **{sim_market}** "
+        f"is below your {alert_threshold_pct}% alert threshold."
+    )
 
 st.subheader("Live Incoming Order Queue")
 
@@ -252,7 +266,9 @@ replenish_mode = inv3.selectbox("Replenishment Mode", SHIPPING_MODES, index=3)
 replenish_market = inv4.selectbox("Supply Hub Market", MARKETS, index=0)
 
 rep_weather_pen, _ = get_live_weather_penalty(replenish_market)
-rep_delay_prob = predict_delay_probability(replenish_mode, replenish_market, base_lead_time, rep_weather_pen, trained_model)
+rep_delay_prob = predict_delay_probability(
+    replenish_mode, replenish_market, base_lead_time, rep_weather_pen, trained_model
+)
 
 inv_stats = compute_dynamic_inventory(
     daily_demand=float(daily_demand),
